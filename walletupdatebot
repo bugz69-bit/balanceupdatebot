@@ -1,0 +1,377 @@
+# app.py
+import os
+import time
+import math
+import requests
+from typing import List, Dict
+from solana.rpc.api import Client
+from solana.publickey import PublicKey
+
+import streamlit as st
+import pandas as pd
+from streamlit_autorefresh import st_autorefresh
+
+# ---------------- CONFIG ----------------
+RPC_URL = "https://api.mainnet-beta.solana.com"  # change to QuickNode/Alchemy for production
+REFRESH_INTERVAL_MS = 2 * 60 * 1000  # 2 minutes
+JUPITER_LITE_PRICE_URL = "https://lite-api.jup.ag/price/v3"  # Jupiter Price V3 (lite)
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+TELEGRAM_CHAT_ID = "8596177360"  # your provided chat id
+
+# Optional mint->symbol hints
+TOKEN_SYMBOLS = {
+    "So11111111111111111111111111111111111111112": "wSOL",
+    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v": "USDC",
+    "Es9vMFrzaCER59Lg1HnP93f5yDk4fLhmGkMRH1RjcK9": "USDT",
+}
+
+LAMPORTS_PER_SOL = 1_000_000_000
+
+# ----------------- HELPERS -----------------
+@st.cache_resource
+def get_client(rpc_url: str):
+    return Client(rpc_url)
+
+def lamports_to_sol(l: int):
+    return None if l is None else l / LAMPORTS_PER_SOL
+
+def chunk_list(xs, n):
+    """Yield successive n-sized chunks from xs."""
+    for i in range(0, len(xs), n):
+        yield xs[i:i+n]
+
+# Fetch SOL balances using getMultipleAccounts (batch)
+def fetch_sol_balances(client: Client, addresses: List[str]) -> Dict[str, float]:
+    pubkeys = [PublicKey(a) for a in addresses]
+    try:
+        resp = client.get_multiple_accounts(pubkeys)
+        values = resp.get("result", {}).get("value", [])
+        out = {}
+        for addr, val in zip(addresses, values):
+            if val is None:
+                out[addr] = None
+            else:
+                out[addr] = lamports_to_sol(val.get("lamports"))
+        return out
+    except Exception:
+        out = {}
+        for a in addresses:
+            r = client.get_balance(PublicKey(a))
+            lam = r.get("result", {}).get("value", None)
+            out[a] = lamports_to_sol(lam)
+        return out
+
+# Fetch SPL token accounts for an owner
+def fetch_spl_tokens_for_owner(client: Client, owner: str):
+    try:
+        r = client.get_token_accounts_by_owner(
+            PublicKey(owner),
+            {"programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"},
+            encoding="jsonParsed"
+        )
+        tokens = []
+        for acc in r["result"]["value"]:
+            info = acc["account"]["data"]["parsed"]["info"]
+            mint = info["mint"]
+            ta = info["tokenAmount"]
+            ui_amount = ta.get("uiAmount")
+            amount = float(ui_amount) if ui_amount is not None else 0.0
+            decimals = ta.get("decimals")
+            tokens.append({"mint": mint, "amount": amount, "decimals": decimals})
+        return tokens
+    except Exception as e:
+        st.warning(f"Error fetching token accounts for {owner}: {e}")
+        return []
+
+# Jupiter Price API: accepts comma-separated mint ids
+def fetch_jupiter_prices(mints: List[str]) -> Dict[str, dict]:
+    out = {}
+    if not mints:
+        return out
+    for chunk in chunk_list(mints, 80):
+        params = {"ids": ",".join(chunk)}
+        try:
+            resp = requests.get(JUPITER_LITE_PRICE_URL, params=params, timeout=15)
+            resp.raise_for_status()
+            data = resp.json()  # expected: { "<mint>": { "priceUsd": ..., ... }, ... }
+            for k, v in data.items():
+                out[k] = v
+        except Exception as e:
+            st.warning(f"Jupiter price fetch failed for chunk: {e}")
+            for k in chunk:
+                out.setdefault(k, None)
+    return out
+
+# Coingecko: get USD -> LKR rate via peg token 'usd-coin' (USDC)
+@st.cache_data(ttl=60)  # cache for 60s to avoid rate limits
+def fetch_usd_to_lkr_rate_coingecko() -> float:
+    """
+    Uses Coingecko simple/price with id 'usd-coin' and vs_currency 'lkr' to get ~1 USD in LKR.
+    This is a pragmatic approach since Coingecko returns token prices in fiat.
+    """
+    try:
+        url = "https://api.coingecko.com/api/v3/simple/price"
+        params = {"ids": "usd-coin", "vs_currencies": "lkr"}
+        resp = requests.get(url, params=params, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+        price_lkr = data.get("usd-coin", {}).get("lkr")
+        if price_lkr is None:
+            raise ValueError("Coingecko did not return LKR price")
+        return float(price_lkr)
+    except Exception as e:
+        st.warning(f"Failed to fetch USD→LKR rate from Coingecko: {e}")
+        return None
+
+# Telegram notifier
+def send_telegram_message(bot_token: str, chat_id: str, text: str):
+    if not bot_token:
+        st.error("TELEGRAM_BOT_TOKEN not set — cannot send Telegram alerts.")
+        return False
+    try:
+        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+        payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+        resp = requests.post(url, data=payload, timeout=10)
+        return resp.status_code == 200
+    except Exception as e:
+        st.warning(f"Failed to send Telegram message: {e}")
+        return False
+
+def arrow_and_color(curr, prev):
+    if prev is None:
+        return "", "black"
+    if curr is None or prev is None:
+        return "", "black"
+    if curr > prev:
+        return "↑", "green"
+    if curr < prev:
+        return "↓", "red"
+    return "", "grey"
+
+# ----------------- STREAMLIT UI -----------------
+st.set_page_config(page_title="Solana Multi-Wallet (SOL + SPL + USD + LKR)", layout="wide")
+st.title("Solana Wallet Dashboard — SOL + SPL tokens + USD & LKR (Jupiter + Coingecko)")
+
+count = st_autorefresh(interval=REFRESH_INTERVAL_MS, key="auto_refresh")
+
+client = get_client(RPC_URL)
+
+with st.sidebar:
+    st.header("Configuration")
+    rpc_in = st.text_input("RPC endpoint", value=RPC_URL, key="rpc_in")
+    st.write("Enter wallet addresses (one per line):")
+    wallets_text = st.text_area("Wallet addresses", value="", height=240)
+    st.markdown("Telegram token must be set as environment variable `TELEGRAM_BOT_TOKEN`.")
+    st.markdown(f"Telegram Chat ID: `{TELEGRAM_CHAT_ID}`")
+    st.markdown("USD→LKR via Coingecko (usd-coin → lkr).")
+
+addresses = [x.strip() for x in wallets_text.splitlines() if x.strip()]
+if not addresses:
+    st.info("Add at least one wallet address in the sidebar to begin.")
+    st.stop()
+
+# Initialize session state for previous snapshot
+if "snapshot" not in st.session_state:
+    st.session_state.snapshot = {}  # { address: { mint_or_SOL: { 'amount':..., 'usd':... } } }
+
+snapshot_prev = st.session_state.snapshot.copy()
+snapshot_curr = {}
+
+start_time = time.time()
+with st.spinner("Fetching balances, prices, and FX rate..."):
+    # 1) fetch SOL balances (batch)
+    sol_map = fetch_sol_balances(client, addresses)
+
+    # 2) fetch SPL tokens per wallet
+    all_token_mints = set()
+    wallet_tokens = {}
+    for addr in addresses:
+        toks = fetch_spl_tokens_for_owner(client, addr)
+        wallet_tokens[addr] = toks
+        for t in toks:
+            all_token_mints.add(t["mint"])
+
+    # include wrapped SOL mint for price lookup
+    all_token_mints.add("So11111111111111111111111111111111111111112")
+
+    # 3) fetch prices from Jupiter in batches
+    price_map = fetch_jupiter_prices(list(all_token_mints))  # keyed by mint; some may be None
+
+    # 4) fetch USD->LKR rate from Coingecko
+    usd_to_lkr = fetch_usd_to_lkr_rate_coingecko()  # float LKR per 1 USD, or None
+
+    # 5) assemble rows and compute USD/LKR values
+    rows = []
+    for addr in addresses:
+        addr_snapshot = {}
+        # SOL row
+        sol_bal = sol_map.get(addr)
+        sol_price_info = price_map.get("So11111111111111111111111111111111111111112")
+        sol_price = None
+        if sol_price_info and isinstance(sol_price_info, dict):
+            sol_price = sol_price_info.get("priceUsd")
+        sol_usd = None if sol_bal is None or sol_price is None else sol_bal * float(sol_price)
+        sol_lkr = None if sol_usd is None or usd_to_lkr is None else sol_usd * float(usd_to_lkr)
+
+        rows.append({
+            "Address": addr,
+            "Asset": "SOL",
+            "Mint": "native",
+            "Amount": sol_bal,
+            "PriceUSD": sol_price,
+            "ValueUSD": sol_usd,
+            "ValueLKR": sol_lkr
+        })
+        addr_snapshot["SOL"] = {"amount": sol_bal, "usd": sol_usd, "lkr": sol_lkr}
+
+        # SPL tokens
+        for t in wallet_tokens.get(addr, []):
+            mint = t["mint"]
+            amt = t["amount"]
+            price_info = price_map.get(mint)
+            price = None
+            usd = None
+            lkr = None
+            if price_info and isinstance(price_info, dict):
+                price = price_info.get("priceUsd")
+                if price is not None:
+                    usd = amt * float(price)
+                    lkr = None if usd is None or usd_to_lkr is None else usd * float(usd_to_lkr)
+            rows.append({
+                "Address": addr,
+                "Asset": TOKEN_SYMBOLS.get(mint, mint[:6] + "..."),
+                "Mint": mint,
+                "Amount": amt,
+                "PriceUSD": price,
+                "ValueUSD": usd,
+                "ValueLKR": lkr
+            })
+            addr_snapshot[mint] = {"amount": amt, "usd": usd, "lkr": lkr}
+
+        snapshot_curr[addr] = addr_snapshot
+
+    elapsed = time.time() - start_time
+
+# Save current snapshot to session state for next run
+st.session_state.snapshot = snapshot_curr
+
+# Build DataFrame
+df = pd.DataFrame(rows)
+
+# Add change arrows and colors comparing to previous snapshot
+arrows = []
+colors = []
+alerts = []  # keep text alerts to send via Telegram
+
+for idx, row in df.iterrows():
+    addr = row["Address"]
+    mint = row["Mint"] if row["Mint"] != "native" else "SOL"
+    prev = snapshot_prev.get(addr, {}).get(mint)
+    prev_amt = prev.get("amount") if prev else None
+    prev_usd = prev.get("usd") if prev else None
+    prev_lkr = prev.get("lkr") if prev else None
+
+    curr_amt = snapshot_curr.get(addr, {}).get(mint, {}).get("amount")
+    curr_usd = snapshot_curr.get(addr, {}).get(mint, {}).get("usd")
+    curr_lkr = snapshot_curr.get(addr, {}).get(mint, {}).get("lkr")
+
+    arrow_amt, color_amt = arrow_and_color(curr_amt, prev_amt)
+    arrow_usd, color_usd = arrow_and_color(curr_usd, prev_usd)
+    arrow_lkr, color_lkr = arrow_and_color(curr_lkr, prev_lkr)
+
+    # prefer USD change arrow/color if available, else amount
+    arrow = arrow_usd if arrow_usd else arrow_amt
+    color = color_usd if arrow_usd else color_amt
+
+    arrows.append(arrow)
+    colors.append(color)
+
+    # If changed (amount or usd) -> prepare an alert entry
+    changed = False
+    if prev_amt is None and curr_amt is not None:
+        changed = True
+    elif prev_amt is not None and curr_amt is not None and not math.isclose(prev_amt, curr_amt, rel_tol=1e-9):
+        changed = True
+    if changed:
+        asset_label = row["Asset"]
+        prev_amt_str = "" if prev_amt is None else f"{prev_amt}"
+        curr_amt_str = "" if curr_amt is None else f"{curr_amt}"
+        prev_usd_str = "" if prev_usd is None else f"${prev_usd:,.2f}"
+        curr_usd_str = "" if curr_usd is None else f"${curr_usd:,.2f}"
+        prev_lkr_str = "" if prev_lkr is None else f"Rs {prev_lkr:,.2f}"
+        curr_lkr_str = "" if curr_lkr is None else f"Rs {curr_lkr:,.2f}"
+        # Build a compact alert line
+        msg = (f"<b>Wallet:</b> <code>{addr}</code>\n"
+               f"<b>{asset_label}</b>: {prev_amt_str} → {curr_amt_str}\n"
+               f"Value: {prev_usd_str} → {curr_usd_str}  ({prev_lkr_str} → {curr_lkr_str})")
+        alerts.append(msg)
+
+df["Change"] = arrows
+df["Color"] = colors
+
+# Display summary and table
+st.write(f"Last update: **{time.strftime('%Y-%m-%d %H:%M:%S')}** — fetch time: {elapsed:.2f}s — refresh count: {count}")
+
+# Format table for display
+if not df.empty:
+    display_df = df.copy()
+    display_df["Amount"] = display_df["Amount"].apply(lambda x: "" if x is None else (f"{x:,.6f}" if abs(x or 0) < 1 else f"{x:,.6f}"))
+    display_df["PriceUSD"] = display_df["PriceUSD"].apply(lambda x: "" if x is None else f"${float(x):,.6f}")
+    display_df["ValueUSD"] = display_df["ValueUSD"].apply(lambda x: "" if x is None else f"${float(x):,.2f}")
+    display_df["ValueLKR"] = display_df["ValueLKR"].apply(lambda x: "" if x is None else f"Rs {float(x):,.2f}")
+    def style_row(r):
+        return [f"color: {r['Color']}" for _ in r]
+    styled = display_df.style.apply(style_row, axis=1)
+    st.dataframe(styled, use_container_width=True)
+else:
+    st.info("No balances found.")
+
+# Show portfolio totals per wallet (USD & LKR)
+totals = []
+for addr in addresses:
+    total_usd = 0.0
+    total_lkr = 0.0
+    for k, v in snapshot_curr.get(addr, {}).items():
+        if v.get("usd") is not None:
+            total_usd += v.get("usd")
+        if v.get("lkr") is not None:
+            total_lkr += v.get("lkr")
+    totals.append({"Address": addr, "PortfolioUSD": total_usd, "PortfolioLKR": total_lkr})
+tot_df = pd.DataFrame(totals)
+if not tot_df.empty:
+    tot_df["PortfolioUSD"] = tot_df["PortfolioUSD"].apply(lambda x: f"${x:,.2f}")
+    tot_df["PortfolioLKR"] = tot_df["PortfolioLKR"].apply(lambda x: f"Rs {x:,.2f}")
+    st.write("Portfolio totals:")
+    st.table(tot_df)
+
+# Send Telegram alerts if changes detected
+if alerts:
+    # Build a combined message including totals per wallet + changes
+    parts = []
+    parts.append("<b>🔔 Solana Wallet Update</b>\n")
+    # include timestamp and FX rate if available
+    timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    parts.append(f"<i>Updated: {timestamp}</i>\n")
+    if usd_to_lkr is not None:
+        parts.append(f"<b>FX</b>: 1 USD ≈ Rs {usd_to_lkr:,.2f}\n")
+    # totals per wallet
+    for t in totals:
+        addr = t["Address"]
+        usd_s = f"${t['PortfolioUSD']}" if isinstance(t['PortfolioUSD'], str) else f"${t['PortfolioUSD']:,.2f}"
+        lkr_s = f"Rs {t['PortfolioLKR']}" if isinstance(t['PortfolioLKR'], str) else f"Rs {t['PortfolioLKR']:,.2f}"
+        # present a shortened address for readability
+        short = addr[:6] + "…" + addr[-4:]
+        parts.append(f"<b>Wallet</b> <code>{short}</code> — {usd_s} | {lkr_s}\n")
+    parts.append("\n<b>Changes:</b>\n")
+    # append each change
+    parts.extend([a + "\n" for a in alerts])
+    full_msg = "\n".join(parts)
+    sent = send_telegram_message(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, full_msg)
+    if sent:
+        st.success("Sent Telegram alert with USD & LKR balances.")
+    else:
+        st.warning("Telegram alert failed (check TELEGRAM_BOT_TOKEN).")
+else:
+    st.info("No balance changes detected since last run.")
+
+st.caption("Prices: Jupiter Price API V3 (lite). FX USD→LKR via Coingecko (usd-coin -> LKR).")
